@@ -1,7 +1,7 @@
 {
   "name": "paseo-yolo",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Auto-approve agent permission requests across all workspaces on a Paseo daemon while leaving questions for you.",
   "license": "MIT",
   "repository": {

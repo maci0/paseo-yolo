@@ -59,9 +59,13 @@ export default function contribute(client: PluginClientContext) {
   async function toggleOrOpenConfirm(
     rpc: PluginClientContext["rpc"],
     openScreen: PluginClientContext["openScreen"],
-    forceOff = false,
+    mode: "toggle" | "off" | "open" = "toggle",
   ) {
-    if (forceOff) {
+    if (mode === "open") {
+      openScreen({ screenId: "yolo" });
+      return;
+    }
+    if (mode === "off") {
       await rpc(yoloDisableRpc, {});
       return;
     }
@@ -81,7 +85,18 @@ export default function contribute(client: PluginClientContext) {
         icon: "Zap",
         context: "global",
         async run({ rpc, openScreen }) {
-          await toggleOrOpenConfirm(rpc, openScreen);
+          await toggleOrOpenConfirm(rpc, openScreen, "toggle");
+        },
+      }),
+    );
+    cleanups.push(
+      client.addAction({
+        id: "open-console",
+        title: "Open YOLO mode console",
+        icon: "ShieldAlert",
+        context: "global",
+        run({ openScreen }) {
+          openScreen({ screenId: "yolo" });
         },
       }),
     );
@@ -90,6 +105,13 @@ export default function contribute(client: PluginClientContext) {
         id: "toggle-yolo",
         action: "toggle",
         keywords: ["yolo", "auto", "approve", "permissions", "allow", "all"],
+      }),
+    );
+    cleanups.push(
+      client.addCommandCenterItem({
+        id: "open-yolo-console",
+        action: "open-console",
+        keywords: ["yolo", "log", "audit", "permissions", "timer"],
       }),
     );
   } else {
@@ -101,7 +123,7 @@ export default function contribute(client: PluginClientContext) {
         context: "global",
         keywords: ["yolo", "auto", "approve", "permissions", "allow", "all"],
         async onSelect({ rpc, openScreen }) {
-          await toggleOrOpenConfirm(rpc, openScreen);
+          await toggleOrOpenConfirm(rpc, openScreen, "toggle");
         },
       }),
     );
@@ -110,12 +132,18 @@ export default function contribute(client: PluginClientContext) {
   cleanups.push(
     client.addSlashCommand({
       name: "yolo",
-      description: "Toggle YOLO mode (auto-approve agent permissions)",
-      argumentHint: "[off]",
+      description: "Toggle YOLO mode or open the live approval console",
+      argumentHint: "[off|log]",
       context: "workspace",
       async onSubmit({ args, rpc, openScreen }) {
         const arg = args.trim().toLowerCase();
-        await toggleOrOpenConfirm(rpc, openScreen, arg === "off" || arg === "disable");
+        if (arg === "off" || arg === "disable" || arg === "disarm") {
+          await toggleOrOpenConfirm(rpc, openScreen, "off");
+        } else if (arg === "log" || arg === "status" || arg === "console") {
+          await toggleOrOpenConfirm(rpc, openScreen, "open");
+        } else {
+          await toggleOrOpenConfirm(rpc, openScreen, "toggle");
+        }
       },
     }),
   );

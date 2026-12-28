@@ -1,9 +1,11 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { createYoloController } from "./server/yolo";
 import {
+  yoloClearHistoryRpc,
   yoloDisableRpc,
   yoloEnableRpc,
   yoloEventsSubscription,
+  yoloExtendRpc,
   yoloStatusRpc,
 } from "./shared/yolo";
 
@@ -14,12 +16,20 @@ export default function contribute(server: PluginServerContext) {
     return controller.refresh(paseo);
   });
 
-  server.handle(yoloEnableRpc, async (_input, { paseo }) => {
-    return controller.enable(paseo);
+  server.handle(yoloEnableRpc, async ({ durationMinutes }, { paseo }) => {
+    return controller.enable(paseo, { durationMinutes });
+  });
+
+  server.handle(yoloExtendRpc, async ({ addMinutes }) => {
+    return controller.extend(addMinutes);
   });
 
   server.handle(yoloDisableRpc, async (_input, { paseo }) => {
     return controller.disable(paseo);
+  });
+
+  server.handle(yoloClearHistoryRpc, async () => {
+    return controller.clearHistory();
   });
 
   server.handle(yoloEventsSubscription, async (_input, { paseo, push, signal }) => {
@@ -43,7 +53,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   const stopBefore = server.addHook("agent.permission.before", async ({ agent, request }, { paseo }) => {
-    await controller.handlePermissionBefore(agent.id, request, paseo);
+    await controller.handlePermissionBefore(agent, request, paseo);
   });
 
   const stopAfter = server.addHook("agent.permission.after", async ({ agent, requestId }, { paseo }) => {
@@ -53,5 +63,6 @@ export default function contribute(server: PluginServerContext) {
   return () => {
     stopAfter();
     stopBefore();
+    controller.dispose();
   };
 }

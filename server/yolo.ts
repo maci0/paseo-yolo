@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
-import type { YoloState } from "../shared/yolo";
+import type { YoloActivityItem, YoloPendingItem, YoloState } from "../shared/yolo";
 
 type ServerPaseoApi = PluginHandlerContext["paseo"];
 type ListedAgent = Awaited<ReturnType<ServerPaseoApi["agents"]["list"]>>["entries"][number]["agent"];
@@ -11,17 +11,32 @@ export type PermissionResponseLike = Parameters<
   ReturnType<ServerPaseoApi["agents"]["ref"]>["respondToPermission"]
 >[0]["response"];
 
+export interface PersistedYoloState {
+  enabled: boolean;
+  armedAt: number | null;
+  expiresAt: number | null;
+}
+
 export interface YoloStore {
-  read(): boolean;
-  write(enabled: boolean): void;
+  read(): PersistedYoloState;
+  write(state: PersistedYoloState): void;
 }
 
 const MAX_AGENT_PAGES = 50;
 const AGENT_PAGE_LIMIT = 200;
+const MAX_RECENT_ITEMS = 20;
+const MAX_PENDING_PREVIEW = 12;
+const MAX_SUMMARY_LENGTH = 110;
 
 export function defaultStatePath(): string {
   const home = process.env.PASEO_HOME?.trim() || join(homedir(), ".paseo");
   return join(home, "plugin-data", "paseo-yolo", "state.json");
+}
+
+function parseOptionalTimestamp(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? Math.floor(value)
+    : null;
 }
 
 export function createFileYoloStore(filePath = defaultStatePath()): YoloStore {
@@ -29,17 +44,26 @@ export function createFileYoloStore(filePath = defaultStatePath()): YoloStore {
     read() {
       try {
         const raw = readFileSync(filePath, "utf8");
-        const parsed = JSON.parse(raw) as { enabled?: unknown };
-        return parsed.enabled === true;
+        const parsed = JSON.parse(raw) as {
+          enabled?: unknown;
+          armedAt?: unknown;
+          expiresAt?: unknown;
+        };
+        const enabled = parsed.enabled === true;
+        return {
+          enabled,
+          armedAt: enabled ? parseOptionalTimestamp(parsed.armedAt) : null,
+          expiresAt: enabled ? parseOptionalTimestamp(parsed.expiresAt) : null,
+        };
       } catch {
-        return false;
+        return { enabled: false, armedAt: null, expiresAt: null };
       }
     },
-    write(enabled) {
+    write(state) {
       const dir = dirname(filePath);
       mkdirSync(dir, { recursive: true, mode: 0o700 });
       const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-      writeFileSync(tmp, JSON.stringify({ enabled }, null, 2) + "\n", { mode: 0o600 });
+      writeFileSync(tmp, JSON.stringify(state, null, 2) + "\n", { mode: 0o600 });
       renameSync(tmp, filePath);
     },
   };
@@ -69,6 +93,61 @@ export function autoApproveAnswer(
     };
   }
   return { behavior: "allow" };
+}
+
+function sanitizeInline(text: string): string {
+  const cleaned = text.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
+  if (cleaned.length <= MAX_SUMMARY_LENGTH) return cleaned;
+  return `${cleaned.slice(0, MAX_SUMMARY_LENGTH - 1)}…`;
+}
+
+function pickInputSummary(input: PermissionRequestLike["input"]): string | null {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return null;
+  const record = input as Record<string, unknown>;
+  for (const key of ["command", "cmd", "file_path", "filePath", "path", "url", "query", "pattern"]) {
+    const val = record[key];
+    if (typeof val === "string" && val.trim().length > 0) {
+      return val;
+    }
+  }
+  const questions = record.questions;
+  if (Array.isArray(questions) && questions.length > 0) {
+    const first = questions[0] as { question?: unknown; header?: unknown } | undefined;
+    if (typeof first?.question === "string" && first.question.trim().length > 0) {
+      return first.question;
+    }
+    if (typeof first?.header === "string" && first.header.trim().length > 0) {
+      return first.header;
+    }
+  }
+  return null;
+}
+
+export function summarizePermissionRequest(
+  request: Pick<PermissionRequestLike, "name" | "title" | "description" | "input" | "kind">,
+): string {
+  const fromInput = pickInputSummary(request.input);
+  if (fromInput) return sanitizeInline(fromInput);
+  if (typeof request.title === "string" && request.title.trim().length > 0) {
+    return sanitizeInline(request.title);
+  }
+  if (typeof request.description === "string" && request.description.trim().length > 0) {
+    return sanitizeInline(request.description);
+  }
+  if (request.kind === "plan") return "Approve implementation plan";
+  if (request.kind === "mode") return "Switch agent mode";
+  if (request.kind === "question") return "Waiting for your answer";
+  return sanitizeInline(request.name || "Permission request");
+}
+
+function normalizeAgentLabel(agent: { title?: string | null; provider?: string; id: string }): string {
+  if (typeof agent.title === "string" && agent.title.trim().length > 0) {
+    return sanitizeInline(agent.title);
+  }
+  if (typeof agent.provider === "string" && agent.provider.trim().length > 0) {
+    return sanitizeInline(agent.provider);
+  }
+  return agent.id.slice(0, 8);
 }
 
 function requestKey(agentId: string, requestId: string): string {
@@ -124,10 +203,15 @@ export interface YoloController {
   getState(): YoloState;
   subscribe(listener: (state: YoloState) => void): () => void;
   refresh(paseo: ServerPaseoApi): Promise<YoloState>;
-  enable(paseo: ServerPaseoApi): Promise<YoloState & { enabled: true; approvedNow: number }>;
-  disable(paseo: ServerPaseoApi): Promise<YoloState & { enabled: false }>;
+  enable(
+    paseo: ServerPaseoApi,
+    options?: { durationMinutes?: number | null },
+  ): Promise<YoloState & { enabled: true; approvedNow: number }>;
+  extend(addMinutes: number): YoloState;
+  disable(paseo?: ServerPaseoApi): Promise<YoloState & { enabled: false }>;
+  clearHistory(): YoloState;
   handlePermissionBefore(
-    agentId: string,
+    agent: { id: string; title?: string | null; provider?: string },
     request: PermissionRequestLike,
     paseo: ServerPaseoApi,
   ): Promise<boolean>;
@@ -136,19 +220,53 @@ export interface YoloController {
     requestId: string,
     paseo: ServerPaseoApi,
   ): Promise<void>;
+  dispose(): void;
 }
 
-export function createYoloController(options: { store?: YoloStore } = {}): YoloController {
+export function createYoloController(
+  options: { store?: YoloStore; now?: () => number } = {},
+): YoloController {
   const store = options.store ?? createFileYoloStore();
-  let enabled = store.read();
+  const now = options.now ?? (() => Date.now());
+
+  const persisted = store.read();
+  let enabled = persisted.enabled;
+  let armedAt = persisted.armedAt;
+  let expiresAt = persisted.expiresAt;
   let pendingCount = 0;
+  let questionCount = 0;
   let approvedCount = 0;
+  let pendingPreview: YoloPendingItem[] = [];
+  let recent: YoloActivityItem[] = [];
+  let expiryTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastPaseo: ServerPaseoApi | null = null;
+
+  if (enabled && expiresAt !== null && expiresAt <= now()) {
+    enabled = false;
+    armedAt = null;
+    expiresAt = null;
+    try {
+      store.write({ enabled: false, armedAt: null, expiresAt: null });
+    } catch {
+      // Ignore write errors during startup reconciliation.
+    }
+  }
+
   let sweptOnStartup = !enabled;
   const inFlight = new Set<string>();
   const subscribers = new Set<(state: YoloState) => void>();
 
   function getState(): YoloState {
-    return { enabled, pendingCount, approvedCount };
+    return {
+      enabled,
+      armedAt,
+      expiresAt,
+      pendingCount,
+      questionCount,
+      approvedCount,
+      pending: pendingPreview,
+      recent,
+    };
   }
 
   function broadcast() {
@@ -158,43 +276,114 @@ export function createYoloController(options: { store?: YoloStore } = {}): YoloC
     }
   }
 
-  function countApprovable(agents: readonly ListedAgent[]): number {
-    let count = 0;
+  function clearExpiryTimer() {
+    if (expiryTimer !== null) {
+      clearTimeout(expiryTimer);
+      expiryTimer = null;
+    }
+  }
+
+  function scheduleExpiryTimer() {
+    clearExpiryTimer();
+    if (!enabled || expiresAt === null) return;
+    const delayMs = Math.max(0, expiresAt - now());
+    expiryTimer = setTimeout(() => {
+      expiryTimer = null;
+      void disable(lastPaseo ?? undefined);
+    }, delayMs);
+    if (typeof expiryTimer === "object" && "unref" in expiryTimer && typeof expiryTimer.unref === "function") {
+      expiryTimer.unref();
+    }
+  }
+
+  scheduleExpiryTimer();
+
+  function persistState() {
+    try {
+      store.write({ enabled, armedAt, expiresAt });
+    } catch (error) {
+      console.error("[paseo-yolo] Failed to persist state", error);
+    }
+  }
+
+  function inspectPending(agents: readonly ListedAgent[]): {
+    approvableCount: number;
+    questionCount: number;
+    preview: YoloPendingItem[];
+  } {
+    let approvableCount = 0;
+    let questions = 0;
+    const preview: YoloPendingItem[] = [];
+
     for (const agent of agents) {
+      const agentLabel = normalizeAgentLabel(agent);
       for (const req of agent.pendingPermissions ?? []) {
         if (inFlight.has(requestKey(agent.id, req.id))) continue;
-        if (autoApproveAnswer(req) !== null) {
-          count += 1;
+        const approvable = autoApproveAnswer(req) !== null;
+        if (approvable) {
+          approvableCount += 1;
+        } else if (req.kind === "question") {
+          questions += 1;
+        }
+        if (preview.length < MAX_PENDING_PREVIEW) {
+          preview.push({
+            id: req.id,
+            agentId: agent.id,
+            agentLabel,
+            kind: req.kind,
+            name: sanitizeInline(req.name || req.kind),
+            summary: summarizePermissionRequest(req),
+            approvable,
+          });
         }
       }
     }
-    return count;
+
+    return { approvableCount, questionCount: questions, preview };
+  }
+
+  function recordApproval(
+    agent: { id: string; title?: string | null; provider?: string },
+    request: PermissionRequestLike,
+  ) {
+    if (request.kind === "question") return;
+    const item: YoloActivityItem = {
+      id: `${request.id}:${now()}`,
+      agentId: agent.id,
+      agentLabel: normalizeAgentLabel(agent),
+      kind: request.kind,
+      name: sanitizeInline(request.name || request.kind),
+      summary: summarizePermissionRequest(request),
+      approvedAt: now(),
+    };
+    recent = [item, ...recent].slice(0, MAX_RECENT_ITEMS);
   }
 
   async function tryApproveOne(
     paseo: ServerPaseoApi,
-    agentId: string,
+    agent: { id: string; title?: string | null; provider?: string },
     request: PermissionRequestLike,
   ): Promise<boolean> {
     const response = autoApproveAnswer(request);
     if (response === null) {
       return false;
     }
-    const key = requestKey(agentId, request.id);
+    const key = requestKey(agent.id, request.id);
     if (inFlight.has(key)) {
       return false;
     }
     inFlight.add(key);
     try {
-      await paseo.agents.ref(agentId).respondToPermission({
+      await paseo.agents.ref(agent.id).respondToPermission({
         requestId: request.id,
         response,
       });
       approvedCount += 1;
+      recordApproval(agent, request);
       return true;
     } catch (error) {
       inFlight.delete(key);
-      console.error("[paseo-yolo] Failed to approve permission", agentId, request.id, error);
+      console.error("[paseo-yolo] Failed to approve permission", agent.id, request.id, error);
       return false;
     }
   }
@@ -207,22 +396,32 @@ export function createYoloController(options: { store?: YoloStore } = {}): YoloC
     for (const agent of agents) {
       for (const req of agent.pendingPermissions ?? []) {
         if (autoApproveAnswer(req) === null) continue;
-        tasks.push(tryApproveOne(paseo, agent.id, req));
+        tasks.push(tryApproveOne(paseo, agent, req));
       }
     }
     const results = await Promise.all(tasks);
     return results.filter(Boolean).length;
   }
 
-  function persistEnabled(next: boolean) {
-    try {
-      store.write(next);
-    } catch (error) {
-      console.error("[paseo-yolo] Failed to persist state", error);
-    }
+  function applyPendingSnapshot(snapshot: {
+    approvableCount: number;
+    questionCount: number;
+    preview: YoloPendingItem[];
+  }): boolean {
+    const prevSerialized = JSON.stringify({ pendingCount, questionCount, pendingPreview });
+    pendingCount = snapshot.approvableCount;
+    questionCount = snapshot.questionCount;
+    pendingPreview = snapshot.preview;
+    const nextSerialized = JSON.stringify({ pendingCount, questionCount, pendingPreview });
+    return prevSerialized !== nextSerialized;
   }
 
   async function refresh(paseo: ServerPaseoApi): Promise<YoloState> {
+    lastPaseo = paseo;
+    if (enabled && expiresAt !== null && expiresAt <= now()) {
+      await disable(paseo);
+      return getState();
+    }
     try {
       const agents = await listAllActiveAgents(paseo);
       let changed = false;
@@ -231,9 +430,7 @@ export function createYoloController(options: { store?: YoloStore } = {}): YoloC
         const approvedNow = await approvePendingFromAgents(paseo, agents);
         if (approvedNow > 0) changed = true;
       }
-      const nextPending = countApprovable(agents);
-      if (nextPending !== pendingCount) {
-        pendingCount = nextPending;
+      if (applyPendingSnapshot(inspectPending(agents))) {
         changed = true;
       }
       if (changed) broadcast();
@@ -245,16 +442,26 @@ export function createYoloController(options: { store?: YoloStore } = {}): YoloC
 
   async function enable(
     paseo: ServerPaseoApi,
+    enableOptions: { durationMinutes?: number | null } = {},
   ): Promise<YoloState & { enabled: true; approvedNow: number }> {
+    lastPaseo = paseo;
+    const current = now();
+    const durationMinutes = enableOptions.durationMinutes ?? null;
     enabled = true;
+    armedAt = current;
+    expiresAt =
+      typeof durationMinutes === "number" && durationMinutes > 0
+        ? current + durationMinutes * 60_000
+        : null;
     sweptOnStartup = true;
-    persistEnabled(true);
+    persistState();
+    scheduleExpiryTimer();
 
     let approvedNow = 0;
     try {
       const agents = await listAllActiveAgents(paseo);
       approvedNow = await approvePendingFromAgents(paseo, agents);
-      pendingCount = countApprovable(agents);
+      applyPendingSnapshot(inspectPending(agents));
     } catch (error) {
       console.error("[paseo-yolo] Failed to sweep pending permissions on enable", error);
     }
@@ -263,35 +470,70 @@ export function createYoloController(options: { store?: YoloStore } = {}): YoloC
     return { ...getState(), enabled: true, approvedNow };
   }
 
-  async function disable(paseo: ServerPaseoApi): Promise<YoloState & { enabled: false }> {
-    enabled = false;
-    sweptOnStartup = true;
-    inFlight.clear();
-    persistEnabled(false);
+  function extend(addMinutes: number): YoloState {
+    if (!enabled) return getState();
+    const base = expiresAt !== null && expiresAt > now() ? expiresAt : now();
+    expiresAt = base + addMinutes * 60_000;
+    persistState();
+    scheduleExpiryTimer();
+    broadcast();
+    return getState();
+  }
 
-    try {
-      const agents = await listAllActiveAgents(paseo);
-      pendingCount = countApprovable(agents);
-    } catch (error) {
-      console.error("[paseo-yolo] Failed to refresh pending permissions on disable", error);
+  async function disable(paseo?: ServerPaseoApi): Promise<YoloState & { enabled: false }> {
+    if (paseo) lastPaseo = paseo;
+    enabled = false;
+    armedAt = null;
+    expiresAt = null;
+    sweptOnStartup = true;
+    clearExpiryTimer();
+    inFlight.clear();
+    persistState();
+
+    const api = paseo ?? lastPaseo;
+    if (api) {
+      try {
+        const agents = await listAllActiveAgents(api);
+        applyPendingSnapshot(inspectPending(agents));
+      } catch (error) {
+        console.error("[paseo-yolo] Failed to refresh pending permissions on disable", error);
+      }
     }
 
     broadcast();
     return { ...getState(), enabled: false };
   }
 
+  function clearHistory(): YoloState {
+    if (recent.length > 0) {
+      recent = [];
+      broadcast();
+    }
+    return getState();
+  }
+
   async function handlePermissionBefore(
-    agentId: string,
+    agent: { id: string; title?: string | null; provider?: string },
     request: PermissionRequestLike,
     paseo: ServerPaseoApi,
   ): Promise<boolean> {
+    lastPaseo = paseo;
+    if (enabled && expiresAt !== null && expiresAt <= now()) {
+      await disable(paseo);
+    }
     if (autoApproveAnswer(request) === null) {
+      if (subscribers.size > 0) {
+        await refresh(paseo);
+      }
       return false;
     }
     if (enabled) {
-      const approved = await tryApproveOne(paseo, agentId, request);
+      const approved = await tryApproveOne(paseo, agent, request);
       if (approved) {
         if (pendingCount > 0) pendingCount -= 1;
+        pendingPreview = pendingPreview.filter(
+          (item) => !(item.agentId === agent.id && item.id === request.id),
+        );
         broadcast();
       }
       return approved;
@@ -307,8 +549,9 @@ export function createYoloController(options: { store?: YoloStore } = {}): YoloC
     requestId: string,
     paseo: ServerPaseoApi,
   ): Promise<void> {
+    lastPaseo = paseo;
     inFlight.delete(requestKey(agentId, requestId));
-    if (!enabled && subscribers.size > 0) {
+    if (subscribers.size > 0) {
       await refresh(paseo);
     }
   }
@@ -320,13 +563,21 @@ export function createYoloController(options: { store?: YoloStore } = {}): YoloC
     };
   }
 
+  function dispose() {
+    clearExpiryTimer();
+    subscribers.clear();
+  }
+
   return {
     getState,
     subscribe,
     refresh,
     enable,
+    extend,
     disable,
+    clearHistory,
     handlePermissionBefore,
     handlePermissionAfter,
+    dispose,
   };
 }
