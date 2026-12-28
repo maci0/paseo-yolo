@@ -1,0 +1,14 @@
+{
+  "id": "paseo-yolo",
+  "name": "YOLO mode",
+  "description": "Auto-approve agent permission requests across all workspaces on a daemon while leaving questions for you. High risk: agents run commands and edit or delete files without asking.",
+  "icon": "assets/icon.png",
+  "media": [
+    "assets/screenshot-popover.png",
+    "assets/screenshot-screen.png",
+    "assets/screenshot-mobile.png"
+  ],
+  "requirements": {
+    "paseo": ">=0.22.4"
+  }
+}
