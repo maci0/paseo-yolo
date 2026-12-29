@@ -8,6 +8,8 @@ Auto-approve agent permission requests across all active workspaces on a Paseo d
 
 The daemon side of the plugin watches incoming `agent.permission.before` hooks. When YOLO mode is armed, it approves waiting and incoming `tool`, `plan`, `mode`, and `other` requests using the primary `allow` action (or the first `allow` action when no primary action is marked, or bare `allow` when no actions are listed). Requests of kind `question` and requests with no `allow` action stay pending for you.
 
+On Paseo 0.23.0 and later the daemon waits for this decision before it shows the request or notifies anyone, so approved requests cause no notification. Paseo 0.22 sends the notification first.
+
 You can arm YOLO mode with an auto-disarm timer (`15m`, `30m`, `1h`) or without a timer (`Always`), and extend an active timer in 15-minute steps. Because approval and timer expiry run on the daemon, arming or disarming from desktop, web, or a phone keeps every connected client in sync and works while the phone is locked or in the background.
 
 ## Setup

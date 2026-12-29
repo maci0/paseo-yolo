@@ -27,6 +27,7 @@ const AGENT_PAGE_LIMIT = 200;
 const MAX_RECENT_ITEMS = 20;
 const MAX_PENDING_PREVIEW = 12;
 const MAX_SUMMARY_LENGTH = 110;
+const PENDING_REFRESH_DELAY_MS = 500;
 
 export function defaultStatePath(): string {
   const home = process.env.PASEO_HOME?.trim() || join(homedir(), ".paseo");
@@ -210,10 +211,15 @@ export interface YoloController {
   extend(addMinutes: number): YoloState;
   disable(paseo?: ServerPaseoApi): Promise<YoloState & { enabled: false }>;
   clearHistory(): YoloState;
+  /**
+   * Returns whether the request is approved. With `byDecision` the caller passes that on to the
+   * daemon; without it the request is already pending and is answered here.
+   */
   handlePermissionBefore(
     agent: { id: string; title?: string | null; provider?: string },
     request: PermissionRequestLike,
     paseo: ServerPaseoApi,
+    options?: { byDecision?: boolean },
   ): Promise<boolean>;
   handlePermissionAfter(
     agentId: string,
@@ -239,6 +245,7 @@ export function createYoloController(
   let pendingPreview: YoloPendingItem[] = [];
   let recent: YoloActivityItem[] = [];
   let expiryTimer: ReturnType<typeof setTimeout> | null = null;
+  let refreshTimer: ReturnType<typeof setTimeout> | null = null;
   let lastPaseo: ServerPaseoApi | null = null;
 
   if (enabled && expiresAt !== null && expiresAt <= now()) {
@@ -512,14 +519,35 @@ export function createYoloController(
     return getState();
   }
 
+  /** The daemon lists a request only after the hook returned, so the list is read a moment later. */
+  function refreshOncePending() {
+    if (subscribers.size === 0 || refreshTimer !== null) return;
+    refreshTimer = setTimeout(() => {
+      refreshTimer = null;
+      if (lastPaseo) void refresh(lastPaseo);
+    }, PENDING_REFRESH_DELAY_MS);
+    refreshTimer.unref?.();
+  }
+
   async function handlePermissionBefore(
     agent: { id: string; title?: string | null; provider?: string },
     request: PermissionRequestLike,
     paseo: ServerPaseoApi,
+    { byDecision = false }: { byDecision?: boolean } = {},
   ): Promise<boolean> {
     lastPaseo = paseo;
     if (enabled && expiresAt !== null && expiresAt <= now()) {
       await disable(paseo);
+    }
+    if (byDecision) {
+      if (enabled && autoApproveAnswer(request) !== null) {
+        approvedCount += 1;
+        recordApproval(agent, request);
+        broadcast();
+        return true;
+      }
+      refreshOncePending();
+      return false;
     }
     if (autoApproveAnswer(request) === null) {
       if (subscribers.size > 0) {
@@ -565,6 +593,7 @@ export function createYoloController(
 
   function dispose() {
     clearExpiryTimer();
+    if (refreshTimer !== null) clearTimeout(refreshTimer);
     subscribers.clear();
   }
 

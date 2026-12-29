@@ -52,8 +52,12 @@ export default function contribute(server: PluginServerContext) {
     };
   });
 
+  // Paseo 0.23.0 asks this hook before it shows a request or notifies anyone, and needs the decision
+  // returned. It came with registerAccessAuthenticator. Paseo 0.22 ignores what the hook returns.
+  const byDecision = "registerAccessAuthenticator" in server;
   const stopBefore = server.addHook("agent.permission.before", async ({ agent, request }, { paseo }) => {
-    await controller.handlePermissionBefore(agent, request, paseo);
+    const approved = await controller.handlePermissionBefore(agent, request, paseo, { byDecision });
+    return byDecision && approved ? { type: "allow" } : undefined;
   });
 
   const stopAfter = server.addHook("agent.permission.after", async ({ agent, requestId }, { paseo }) => {

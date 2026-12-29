@@ -374,6 +374,26 @@ describe("createYoloController", () => {
     }
   });
 
+  it("only decides, without answering itself, when the daemon waits for the decision", async () => {
+    const store = createMemoryStore({ enabled: true, armedAt: 1000, expiresAt: null });
+    const { paseo, responses } = createFakePaseo({ pages: [] });
+    const controller = createYoloController({ store });
+    const decide = (request: PermissionRequestLike) =>
+      controller.handlePermissionBefore({ id: "a1" }, request, paseo, { byDecision: true });
+    try {
+      assert.equal(await decide(makeRequest({ id: "tool", kind: "tool" })), true);
+      assert.equal(await decide(makeRequest({ id: "question", kind: "question" })), false);
+      assert.equal(controller.getState().approvedCount, 1);
+      assert.equal(controller.getState().recent.length, 1);
+
+      await controller.disable(paseo);
+      assert.equal(await decide(makeRequest({ id: "after-off", kind: "tool" })), false);
+      assert.deepEqual(responses, []);
+    } finally {
+      controller.dispose();
+    }
+  });
+
   it("handles respondToPermission rejection without inflating approvedCount", async () => {
     const store = createMemoryStore({ enabled: true, armedAt: 1000, expiresAt: null });
     const { paseo } = createFakePaseo({

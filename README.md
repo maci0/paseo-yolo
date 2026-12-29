@@ -17,6 +17,7 @@ Approval and countdown timers run inside the daemon using the `agent.permission.
 
 - Approves `tool`, `plan`, `mode`, and `other` permission requests using the primary `allow` action (or the first `allow` action, or bare `allow` when no actions are listed).
 - Leaves `question` requests and deny-only requests pending for you.
+- On Paseo 0.23.0 and later, approves before the daemon shows the request, so phones get no "Agent needs permission" notification for it. Paseo 0.22 notifies before it tells plugins.
 - Supports auto-disarm timers (`15m`, `30m`, `1h`, or `Always`) with a `+15m` extend action and live countdown badges in the sidebar footer and composer pill.
 - Previews waiting requests before arming and streams auto-approved commands, edits, tools, and plans in the session approval log with tap-to-open agent links.
 - Persists the armed state and expiry timestamp on the daemon host in `$PASEO_HOME/plugin-data/paseo-yolo/state.json`.
