@@ -61,6 +61,7 @@ interface FakeAgentRecord {
 function createFakePaseo(options: {
   pages: FakeAgentRecord[][];
   rejectIncludeBackground?: boolean;
+  listImpl?: (opts?: { includeBackground?: boolean; page?: { cursor?: string } }) => Promise<void>;
   respondImpl?: (agentId: string, requestId: string, response: PermissionResponseLike) => Promise<void>;
 }) {
   const responses: Array<{ agentId: string; requestId: string; response: PermissionResponseLike }> = [];
@@ -68,6 +69,9 @@ function createFakePaseo(options: {
   const paseo = {
     agents: {
       async list(opts?: { includeBackground?: boolean; page?: { cursor?: string } }) {
+        if (options.listImpl) {
+          await options.listImpl(opts);
+        }
         if (options.rejectIncludeBackground && opts?.includeBackground) {
           throw new Error("Update the host to use includeBackground");
         }
@@ -409,6 +413,185 @@ describe("createYoloController", () => {
       assert.equal(approved, false);
       assert.equal(controller.getState().approvedCount, 0);
       assert.equal(controller.getState().recent.length, 0);
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it("propagates write errors on disable while keeping YOLO off in memory", async () => {
+    const backed = createMemoryStore({ enabled: true, armedAt: 1000, expiresAt: null });
+    let failWrites = true;
+    const flakyStore: YoloStore = {
+      read: () => backed.read(),
+      write(next) {
+        if (failWrites) {
+          throw new Error("ENOSPC: no space left on device");
+        }
+        backed.write(next);
+      },
+    };
+    const { paseo, responses } = createFakePaseo({ pages: [] });
+    const controller = createYoloController({ store: flakyStore });
+    try {
+      await assert.rejects(() => controller.disable(paseo), /ENOSPC/);
+      assert.equal(controller.getState().enabled, false);
+      assert.equal(
+        await controller.handlePermissionBefore(
+          { id: "a1" },
+          makeRequest({ id: "after-failed-write", kind: "tool" }),
+          paseo,
+        ),
+        false,
+      );
+      assert.deepEqual(responses, []);
+
+      // A new controller on the same store reads the un-updated disk state.
+      const restarted = createYoloController({ store: flakyStore });
+      try {
+        assert.equal(restarted.getState().enabled, true);
+      } finally {
+        restarted.dispose();
+      }
+
+      // enable and extend also surface write errors without mutating in-memory state.
+      await assert.rejects(() => controller.enable(paseo, { durationMinutes: 30 }), /ENOSPC/);
+      assert.equal(controller.getState().enabled, false);
+
+      failWrites = false;
+      await controller.enable(paseo, { durationMinutes: 30 });
+      const beforeExtend = controller.getState().expiresAt;
+      failWrites = true;
+      assert.throws(() => controller.extend(15), /ENOSPC/);
+      assert.equal(controller.getState().expiresAt, beforeExtend);
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it("does not approve pending requests or report enabled when disabled during enable sweep", async () => {
+    const store = createMemoryStore();
+    const pages: FakeAgentRecord[][] = [
+      [
+        {
+          id: "a1",
+          title: "Builder",
+          pendingPermissions: [makeRequest({ id: "gated-tool", kind: "tool" })],
+        },
+      ],
+    ];
+    let releaseList!: () => void;
+    let enteredList!: () => void;
+    const listEntered = new Promise<void>((resolve) => {
+      enteredList = resolve;
+    });
+    let listCalls = 0;
+    const { paseo, responses } = createFakePaseo({
+      pages,
+      async listImpl() {
+        listCalls += 1;
+        if (listCalls === 1) {
+          enteredList();
+          await new Promise<void>((resolve) => {
+            releaseList = resolve;
+          });
+        }
+      },
+    });
+    const controller = createYoloController({ store });
+    try {
+      const enablePromise = controller.enable(paseo, { durationMinutes: 30 });
+      await listEntered;
+      const disabledState = await controller.disable(paseo);
+      assert.equal(disabledState.enabled, false);
+      releaseList();
+
+      const enableResult = await enablePromise;
+      assert.equal(enableResult.enabled, false);
+      assert.equal(enableResult.approvedNow, 0);
+      assert.equal(controller.getState().enabled, false);
+      assert.deepEqual(responses, []);
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it("does not approve pending requests when disabled during startup refresh sweep", async () => {
+    const store = createMemoryStore({ enabled: true, armedAt: 1000, expiresAt: null });
+    const pages: FakeAgentRecord[][] = [
+      [
+        {
+          id: "a1",
+          title: "Runner",
+          pendingPermissions: [makeRequest({ id: "startup-gated", kind: "tool" })],
+        },
+      ],
+    ];
+    let releaseList!: () => void;
+    let enteredList!: () => void;
+    const listEntered = new Promise<void>((resolve) => {
+      enteredList = resolve;
+    });
+    let listCalls = 0;
+    const { paseo, responses } = createFakePaseo({
+      pages,
+      async listImpl() {
+        listCalls += 1;
+        if (listCalls === 1) {
+          enteredList();
+          await new Promise<void>((resolve) => {
+            releaseList = resolve;
+          });
+        }
+      },
+    });
+    const controller = createYoloController({ store });
+    try {
+      const refreshPromise = controller.refresh(paseo);
+      await listEntered;
+      await controller.disable(paseo);
+      releaseList();
+
+      const refreshed = await refreshPromise;
+      assert.equal(refreshed.enabled, false);
+      assert.equal(controller.getState().approvedCount, 0);
+      assert.deepEqual(responses, []);
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it("stops approving remaining queued requests if disabled mid-sweep", async () => {
+    const store = createMemoryStore();
+    const pages: FakeAgentRecord[][] = [
+      [
+        {
+          id: "a1",
+          title: "Runner",
+          pendingPermissions: [
+            makeRequest({ id: "req-1", kind: "tool" }),
+            makeRequest({ id: "req-2", kind: "tool" }),
+          ],
+        },
+      ],
+    ];
+    let controller!: ReturnType<typeof createYoloController>;
+    const { paseo, responses } = createFakePaseo({
+      pages,
+      async respondImpl(_agentId, requestId) {
+        if (requestId === "req-1") {
+          await controller.disable();
+        }
+      },
+    });
+    controller = createYoloController({ store });
+    try {
+      const result = await controller.enable(paseo, { durationMinutes: 30 });
+      assert.equal(result.enabled, false);
+      assert.equal(result.approvedNow, 1);
+      assert.deepEqual(
+        responses.map((item) => item.requestId),
+        ["req-1"],
+      );
     } finally {
       controller.dispose();
     }

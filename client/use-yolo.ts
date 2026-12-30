@@ -65,7 +65,9 @@ export function useYolo() {
     onSuccess(result, durationMinutes) {
       const { approvedNow, ...nextState } = result;
       queryClient.setQueryData<YoloState>(QUERY_KEY, nextState);
-      toast.show(formatEnableToast(approvedNow, durationMinutes), { variant: "warning" });
+      if (nextState.enabled) {
+        toast.show(formatEnableToast(approvedNow, durationMinutes), { variant: "warning" });
+      }
     },
     onError() {
       toast.error("Could not arm YOLO mode.");
@@ -89,7 +91,9 @@ export function useYolo() {
     mutationFn: () => callDisable(EMPTY_INPUT),
     onSuccess(nextState) {
       queryClient.setQueryData<YoloState>(QUERY_KEY, nextState);
-      toast.show("YOLO mode off", { variant: "default" });
+      if (!nextState.enabled) {
+        toast.show("YOLO mode off", { variant: "default" });
+      }
     },
     onError() {
       toast.error("Could not disarm YOLO mode.");

@@ -207,9 +207,9 @@ export interface YoloController {
   enable(
     paseo: ServerPaseoApi,
     options?: { durationMinutes?: number | null },
-  ): Promise<YoloState & { enabled: true; approvedNow: number }>;
+  ): Promise<YoloState & { approvedNow: number }>;
   extend(addMinutes: number): YoloState;
-  disable(paseo?: ServerPaseoApi): Promise<YoloState & { enabled: false }>;
+  disable(paseo?: ServerPaseoApi): Promise<YoloState>;
   clearHistory(): YoloState;
   /**
    * Returns whether the request is approved. With `byDecision` the caller passes that on to the
@@ -260,8 +260,17 @@ export function createYoloController(
   }
 
   let sweptOnStartup = !enabled;
+  let generation = 0;
   const inFlight = new Set<string>();
   const subscribers = new Set<(state: YoloState) => void>();
+
+  function isArmedFor(expectedGeneration: number): boolean {
+    return (
+      enabled &&
+      generation === expectedGeneration &&
+      (expiresAt === null || expiresAt > now())
+    );
+  }
 
   function getState(): YoloState {
     return {
@@ -296,7 +305,9 @@ export function createYoloController(
     const delayMs = Math.max(0, expiresAt - now());
     expiryTimer = setTimeout(() => {
       expiryTimer = null;
-      void disable(lastPaseo ?? undefined);
+      void disable(lastPaseo ?? undefined).catch((error) => {
+        console.error("[paseo-yolo] Failed to persist expired state", error);
+      });
     }, delayMs);
     if (typeof expiryTimer === "object" && "unref" in expiryTimer && typeof expiryTimer.unref === "function") {
       expiryTimer.unref();
@@ -305,11 +316,12 @@ export function createYoloController(
 
   scheduleExpiryTimer();
 
-  function persistState() {
+  function persistState(next: PersistedYoloState) {
     try {
-      store.write({ enabled, armedAt, expiresAt });
+      store.write(next);
     } catch (error) {
       console.error("[paseo-yolo] Failed to persist state", error);
+      throw error;
     }
   }
 
@@ -370,7 +382,11 @@ export function createYoloController(
     paseo: ServerPaseoApi,
     agent: { id: string; title?: string | null; provider?: string },
     request: PermissionRequestLike,
+    expectedGeneration: number,
   ): Promise<boolean> {
+    if (!isArmedFor(expectedGeneration)) {
+      return false;
+    }
     const response = autoApproveAnswer(request);
     if (response === null) {
       return false;
@@ -398,16 +414,21 @@ export function createYoloController(
   async function approvePendingFromAgents(
     paseo: ServerPaseoApi,
     agents: readonly ListedAgent[],
+    expectedGeneration: number,
   ): Promise<number> {
-    const tasks: Array<Promise<boolean>> = [];
+    let approved = 0;
     for (const agent of agents) {
       for (const req of agent.pendingPermissions ?? []) {
+        if (!isArmedFor(expectedGeneration)) {
+          return approved;
+        }
         if (autoApproveAnswer(req) === null) continue;
-        tasks.push(tryApproveOne(paseo, agent, req));
+        if (await tryApproveOne(paseo, agent, req, expectedGeneration)) {
+          approved += 1;
+        }
       }
     }
-    const results = await Promise.all(tasks);
-    return results.filter(Boolean).length;
+    return approved;
   }
 
   function applyPendingSnapshot(snapshot: {
@@ -426,22 +447,33 @@ export function createYoloController(
   async function refresh(paseo: ServerPaseoApi): Promise<YoloState> {
     lastPaseo = paseo;
     if (enabled && expiresAt !== null && expiresAt <= now()) {
-      await disable(paseo);
+      try {
+        await disable(paseo);
+      } catch (error) {
+        console.error("[paseo-yolo] Failed to persist expired state", error);
+      }
       return getState();
+    }
+    const startGeneration = generation;
+    const shouldSweep = enabled && !sweptOnStartup;
+    if (shouldSweep) {
+      sweptOnStartup = true;
     }
     try {
       const agents = await listAllActiveAgents(paseo);
       let changed = false;
-      if (enabled && !sweptOnStartup) {
-        sweptOnStartup = true;
-        const approvedNow = await approvePendingFromAgents(paseo, agents);
+      if (shouldSweep && isArmedFor(startGeneration)) {
+        const approvedNow = await approvePendingFromAgents(paseo, agents, startGeneration);
         if (approvedNow > 0) changed = true;
       }
-      if (applyPendingSnapshot(inspectPending(agents))) {
+      if (generation === startGeneration && applyPendingSnapshot(inspectPending(agents))) {
         changed = true;
       }
       if (changed) broadcast();
     } catch (error) {
+      if (shouldSweep && isArmedFor(startGeneration)) {
+        sweptOnStartup = false;
+      }
       console.error("[paseo-yolo] Failed to refresh pending permissions", error);
     }
     return getState();
@@ -450,65 +482,81 @@ export function createYoloController(
   async function enable(
     paseo: ServerPaseoApi,
     enableOptions: { durationMinutes?: number | null } = {},
-  ): Promise<YoloState & { enabled: true; approvedNow: number }> {
+  ): Promise<YoloState & { approvedNow: number }> {
     lastPaseo = paseo;
     const current = now();
     const durationMinutes = enableOptions.durationMinutes ?? null;
-    enabled = true;
-    armedAt = current;
-    expiresAt =
+    const nextExpiresAt =
       typeof durationMinutes === "number" && durationMinutes > 0
         ? current + durationMinutes * 60_000
         : null;
+    persistState({ enabled: true, armedAt: current, expiresAt: nextExpiresAt });
+
+    enabled = true;
+    armedAt = current;
+    expiresAt = nextExpiresAt;
+    generation += 1;
+    const armGeneration = generation;
     sweptOnStartup = true;
-    persistState();
     scheduleExpiryTimer();
+    broadcast();
 
     let approvedNow = 0;
     try {
       const agents = await listAllActiveAgents(paseo);
-      approvedNow = await approvePendingFromAgents(paseo, agents);
-      applyPendingSnapshot(inspectPending(agents));
+      if (isArmedFor(armGeneration)) {
+        approvedNow = await approvePendingFromAgents(paseo, agents, armGeneration);
+      }
+      if (generation === armGeneration) {
+        applyPendingSnapshot(inspectPending(agents));
+        broadcast();
+      }
     } catch (error) {
       console.error("[paseo-yolo] Failed to sweep pending permissions on enable", error);
     }
 
-    broadcast();
-    return { ...getState(), enabled: true, approvedNow };
+    return { ...getState(), approvedNow };
   }
 
   function extend(addMinutes: number): YoloState {
     if (!enabled) return getState();
     const base = expiresAt !== null && expiresAt > now() ? expiresAt : now();
-    expiresAt = base + addMinutes * 60_000;
-    persistState();
+    const nextExpiresAt = base + addMinutes * 60_000;
+    persistState({ enabled, armedAt, expiresAt: nextExpiresAt });
+    expiresAt = nextExpiresAt;
     scheduleExpiryTimer();
     broadcast();
     return getState();
   }
 
-  async function disable(paseo?: ServerPaseoApi): Promise<YoloState & { enabled: false }> {
+  async function disable(paseo?: ServerPaseoApi): Promise<YoloState> {
     if (paseo) lastPaseo = paseo;
     enabled = false;
     armedAt = null;
     expiresAt = null;
+    generation += 1;
+    const disarmGeneration = generation;
     sweptOnStartup = true;
     clearExpiryTimer();
     inFlight.clear();
-    persistState();
+    broadcast();
+
+    persistState({ enabled: false, armedAt: null, expiresAt: null });
 
     const api = paseo ?? lastPaseo;
     if (api) {
       try {
         const agents = await listAllActiveAgents(api);
-        applyPendingSnapshot(inspectPending(agents));
+        if (generation === disarmGeneration) {
+          applyPendingSnapshot(inspectPending(agents));
+          broadcast();
+        }
       } catch (error) {
         console.error("[paseo-yolo] Failed to refresh pending permissions on disable", error);
       }
     }
 
-    broadcast();
-    return { ...getState(), enabled: false };
+    return getState();
   }
 
   function clearHistory(): YoloState {
@@ -537,10 +585,15 @@ export function createYoloController(
   ): Promise<boolean> {
     lastPaseo = paseo;
     if (enabled && expiresAt !== null && expiresAt <= now()) {
-      await disable(paseo);
+      try {
+        await disable(paseo);
+      } catch (error) {
+        console.error("[paseo-yolo] Failed to persist expired state", error);
+      }
     }
+    const currentGeneration = generation;
     if (byDecision) {
-      if (enabled && autoApproveAnswer(request) !== null) {
+      if (isArmedFor(currentGeneration) && autoApproveAnswer(request) !== null) {
         approvedCount += 1;
         recordApproval(agent, request);
         broadcast();
@@ -555,8 +608,8 @@ export function createYoloController(
       }
       return false;
     }
-    if (enabled) {
-      const approved = await tryApproveOne(paseo, agent, request);
+    if (isArmedFor(currentGeneration)) {
+      const approved = await tryApproveOne(paseo, agent, request, currentGeneration);
       if (approved) {
         if (pendingCount > 0) pendingCount -= 1;
         pendingPreview = pendingPreview.filter(
