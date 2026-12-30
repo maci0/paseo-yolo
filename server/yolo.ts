@@ -1,204 +1,28 @@
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { dirname, join } from "node:path";
-import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { YoloActivityItem, YoloPendingItem, YoloState } from "../shared/yolo";
+import {
+  type ServerPaseoApi,
+  type ListedAgent,
+  type PermissionRequestLike,
+  autoApproveAnswer,
+  sanitizeInline,
+  summarizePermissionRequest,
+  normalizeAgentLabel,
+  requestKey,
+  listAllActiveAgents,
+} from "./permissions";
+import { type PersistedYoloState, type YoloStore, createFileYoloStore } from "./store";
 
-type ServerPaseoApi = PluginHandlerContext["paseo"];
-type ListedAgent = Awaited<ReturnType<ServerPaseoApi["agents"]["list"]>>["entries"][number]["agent"];
-export type PermissionRequestLike = ListedAgent["pendingPermissions"][number];
-export type PermissionResponseLike = Parameters<
-  ReturnType<ServerPaseoApi["agents"]["ref"]>["respondToPermission"]
->[0]["response"];
+export {
+  type PermissionRequestLike,
+  type PermissionResponseLike,
+  autoApproveAnswer,
+  summarizePermissionRequest,
+} from "./permissions";
+export { type PersistedYoloState, type YoloStore, defaultStatePath, createFileYoloStore } from "./store";
 
-export interface PersistedYoloState {
-  enabled: boolean;
-  armedAt: number | null;
-  expiresAt: number | null;
-}
-
-export interface YoloStore {
-  read(): PersistedYoloState;
-  write(state: PersistedYoloState): void;
-}
-
-const MAX_AGENT_PAGES = 50;
-const AGENT_PAGE_LIMIT = 200;
 const MAX_RECENT_ITEMS = 20;
 const MAX_PENDING_PREVIEW = 12;
-const MAX_SUMMARY_LENGTH = 110;
 const PENDING_REFRESH_DELAY_MS = 500;
-
-export function defaultStatePath(): string {
-  const home = process.env.PASEO_HOME?.trim() || join(homedir(), ".paseo");
-  return join(home, "plugin-data", "paseo-yolo", "state.json");
-}
-
-function parseOptionalTimestamp(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0
-    ? Math.floor(value)
-    : null;
-}
-
-export function createFileYoloStore(filePath = defaultStatePath()): YoloStore {
-  return {
-    read() {
-      try {
-        const raw = readFileSync(filePath, "utf8");
-        const parsed = JSON.parse(raw) as {
-          enabled?: unknown;
-          armedAt?: unknown;
-          expiresAt?: unknown;
-        };
-        const enabled = parsed.enabled === true;
-        return {
-          enabled,
-          armedAt: enabled ? parseOptionalTimestamp(parsed.armedAt) : null,
-          expiresAt: enabled ? parseOptionalTimestamp(parsed.expiresAt) : null,
-        };
-      } catch {
-        return { enabled: false, armedAt: null, expiresAt: null };
-      }
-    },
-    write(state) {
-      const dir = dirname(filePath);
-      mkdirSync(dir, { recursive: true, mode: 0o700 });
-      const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-      writeFileSync(tmp, JSON.stringify(state, null, 2) + "\n", { mode: 0o600 });
-      renameSync(tmp, filePath);
-    },
-  };
-}
-
-/**
- * Returns the allow response for a permission request, or null for questions
- * and requests that offer no allow action.
- */
-export function autoApproveAnswer(
-  request: Pick<PermissionRequestLike, "kind" | "actions">,
-): PermissionResponseLike | null {
-  if (request.kind === "question") {
-    return null;
-  }
-  const actions = request.actions;
-  if (Array.isArray(actions) && actions.length > 0) {
-    const allow =
-      actions.find((action) => action.behavior === "allow" && action.variant === "primary") ??
-      actions.find((action) => action.behavior === "allow");
-    if (!allow) {
-      return null;
-    }
-    return {
-      behavior: "allow",
-      selectedActionId: allow.id,
-    };
-  }
-  return { behavior: "allow" };
-}
-
-function sanitizeInline(text: string): string {
-  const cleaned = text.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
-  if (cleaned.length <= MAX_SUMMARY_LENGTH) return cleaned;
-  return `${cleaned.slice(0, MAX_SUMMARY_LENGTH - 1)}…`;
-}
-
-function pickInputSummary(input: PermissionRequestLike["input"]): string | null {
-  if (!input || typeof input !== "object" || Array.isArray(input)) return null;
-  const record = input as Record<string, unknown>;
-  for (const key of ["command", "cmd", "file_path", "filePath", "path", "url", "query", "pattern"]) {
-    const val = record[key];
-    if (typeof val === "string" && val.trim().length > 0) {
-      return val;
-    }
-  }
-  const questions = record.questions;
-  if (Array.isArray(questions) && questions.length > 0) {
-    const first = questions[0] as { question?: unknown; header?: unknown } | undefined;
-    if (typeof first?.question === "string" && first.question.trim().length > 0) {
-      return first.question;
-    }
-    if (typeof first?.header === "string" && first.header.trim().length > 0) {
-      return first.header;
-    }
-  }
-  return null;
-}
-
-export function summarizePermissionRequest(
-  request: Pick<PermissionRequestLike, "name" | "title" | "description" | "input" | "kind">,
-): string {
-  const fromInput = pickInputSummary(request.input);
-  if (fromInput) return sanitizeInline(fromInput);
-  if (typeof request.title === "string" && request.title.trim().length > 0) {
-    return sanitizeInline(request.title);
-  }
-  if (typeof request.description === "string" && request.description.trim().length > 0) {
-    return sanitizeInline(request.description);
-  }
-  if (request.kind === "plan") return "Approve implementation plan";
-  if (request.kind === "mode") return "Switch agent mode";
-  if (request.kind === "question") return "Waiting for your answer";
-  return sanitizeInline(request.name || "Permission request");
-}
-
-function normalizeAgentLabel(agent: { title?: string | null; provider?: string; id: string }): string {
-  if (typeof agent.title === "string" && agent.title.trim().length > 0) {
-    return sanitizeInline(agent.title);
-  }
-  if (typeof agent.provider === "string" && agent.provider.trim().length > 0) {
-    return sanitizeInline(agent.provider);
-  }
-  return agent.id.slice(0, 8);
-}
-
-function requestKey(agentId: string, requestId: string): string {
-  return `${agentId}\u0000${requestId}`;
-}
-
-async function listActiveAgentsPage(
-  paseo: ServerPaseoApi,
-  cursor: string | undefined,
-  includeBackground: boolean,
-) {
-  return paseo.agents.list({
-    scope: "active",
-    ...(includeBackground ? { includeBackground: true } : {}),
-    page: {
-      limit: AGENT_PAGE_LIMIT,
-      ...(cursor ? { cursor } : {}),
-    },
-  });
-}
-
-async function listAllActiveAgents(paseo: ServerPaseoApi): Promise<ListedAgent[]> {
-  const agents: ListedAgent[] = [];
-  const seenCursors = new Set<string>();
-  let cursor: string | undefined;
-  let includeBackground = true;
-
-  for (let page = 0; page < MAX_AGENT_PAGES; page += 1) {
-    let result: Awaited<ReturnType<ServerPaseoApi["agents"]["list"]>>;
-    try {
-      result = await listActiveAgentsPage(paseo, cursor, includeBackground);
-    } catch (error) {
-      if (!includeBackground) throw error;
-      includeBackground = false;
-      result = await listActiveAgentsPage(paseo, cursor, false);
-    }
-
-    for (const entry of result.entries) {
-      agents.push(entry.agent);
-    }
-    const nextCursor = result.pageInfo.nextCursor;
-    if (!result.pageInfo.hasMore || !nextCursor || seenCursors.has(nextCursor)) {
-      break;
-    }
-    seenCursors.add(nextCursor);
-    cursor = nextCursor;
-  }
-
-  return agents;
-}
 
 export interface YoloController {
   getState(): YoloState;
