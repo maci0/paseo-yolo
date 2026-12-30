@@ -62,7 +62,6 @@ export const yoloEnableRpc = defineRpc({
     durationMinutes: z.number().int().positive().max(1440).nullable().optional(),
   }),
   output: yoloStateSchema.extend({
-    enabled: z.literal(true),
     approvedNow: z.number().int().nonnegative(),
   }),
 });
@@ -78,9 +77,7 @@ export const yoloExtendRpc = defineRpc({
 export const yoloDisableRpc = defineRpc({
   name: "yolo.disable",
   input: z.object({}),
-  output: yoloStateSchema.extend({
-    enabled: z.literal(false),
-  }),
+  output: yoloStateSchema,
 });
 
 export const yoloClearHistoryRpc = defineRpc({
