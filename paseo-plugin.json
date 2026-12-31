@@ -8,6 +8,14 @@
     "assets/screenshot-screen.png",
     "assets/screenshot-mobile.png"
   ],
+  "managerActions": {
+    "yolo.status": { "description": "Read whether YOLO mode is on, until when, and what it approved.", "effect": "read" },
+    "yolo.disable": { "description": "Turn YOLO mode off." },
+    "yolo.clear_history": { "description": "Delete the list of approved requests." },
+    "yolo.enable": { "hidden": true },
+    "yolo.extend": { "hidden": true },
+    "/yolo": { "hidden": true }
+  },
   "requirements": {
     "paseo": ">=0.22.4"
   }
