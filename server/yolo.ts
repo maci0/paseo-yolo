@@ -54,7 +54,7 @@ export interface YoloController {
 }
 
 export function createYoloController(
-  options: { store?: YoloStore; now?: () => number } = {},
+  options: { store?: YoloStore; now?: () => number; backgroundPaseo?: ServerPaseoApi } = {},
 ): YoloController {
   const store = options.store ?? createFileYoloStore();
   const now = options.now ?? (() => Date.now());
@@ -70,7 +70,7 @@ export function createYoloController(
   let recent: YoloActivityItem[] = [];
   let expiryTimer: ReturnType<typeof setTimeout> | null = null;
   let refreshTimer: ReturnType<typeof setTimeout> | null = null;
-  let lastPaseo: ServerPaseoApi | null = null;
+  const backgroundPaseo = options.backgroundPaseo;
 
   if (enabled && expiresAt !== null && expiresAt <= now()) {
     enabled = false;
@@ -129,7 +129,7 @@ export function createYoloController(
     const delayMs = Math.max(0, expiresAt - now());
     expiryTimer = setTimeout(() => {
       expiryTimer = null;
-      void disable(lastPaseo ?? undefined).catch((error) => {
+      void disable(backgroundPaseo).catch((error) => {
         console.error("[paseo-yolo] Failed to persist expired state", error);
       });
     }, delayMs);
@@ -269,7 +269,6 @@ export function createYoloController(
   }
 
   async function refresh(paseo: ServerPaseoApi): Promise<YoloState> {
-    lastPaseo = paseo;
     if (enabled && expiresAt !== null && expiresAt <= now()) {
       try {
         await disable(paseo);
@@ -307,7 +306,6 @@ export function createYoloController(
     paseo: ServerPaseoApi,
     enableOptions: { durationMinutes?: number | null } = {},
   ): Promise<YoloState & { approvedNow: number }> {
-    lastPaseo = paseo;
     const current = now();
     const durationMinutes = enableOptions.durationMinutes ?? null;
     const nextExpiresAt =
@@ -354,7 +352,6 @@ export function createYoloController(
   }
 
   async function disable(paseo?: ServerPaseoApi): Promise<YoloState> {
-    if (paseo) lastPaseo = paseo;
     enabled = false;
     armedAt = null;
     expiresAt = null;
@@ -367,10 +364,9 @@ export function createYoloController(
 
     persistState({ enabled: false, armedAt: null, expiresAt: null });
 
-    const api = paseo ?? lastPaseo;
-    if (api) {
+    if (paseo) {
       try {
-        const agents = await listAllActiveAgents(api);
+        const agents = await listAllActiveAgents(paseo);
         if (generation === disarmGeneration) {
           applyPendingSnapshot(inspectPending(agents));
           broadcast();
@@ -393,10 +389,10 @@ export function createYoloController(
 
   /** The daemon lists a request only after the hook returned, so the list is read a moment later. */
   function refreshOncePending() {
-    if (subscribers.size === 0 || refreshTimer !== null) return;
+    if (!backgroundPaseo || subscribers.size === 0 || refreshTimer !== null) return;
     refreshTimer = setTimeout(() => {
       refreshTimer = null;
-      if (lastPaseo) void refresh(lastPaseo);
+      void refresh(backgroundPaseo);
     }, PENDING_REFRESH_DELAY_MS);
     refreshTimer.unref?.();
   }
@@ -407,7 +403,6 @@ export function createYoloController(
     paseo: ServerPaseoApi,
     { byDecision = false }: { byDecision?: boolean } = {},
   ): Promise<boolean> {
-    lastPaseo = paseo;
     if (enabled && expiresAt !== null && expiresAt <= now()) {
       try {
         await disable(paseo);
@@ -454,7 +449,6 @@ export function createYoloController(
     requestId: string,
     paseo: ServerPaseoApi,
   ): Promise<void> {
-    lastPaseo = paseo;
     inFlight.delete(requestKey(agentId, requestId));
     if (subscribers.size > 0) {
       await refresh(paseo);

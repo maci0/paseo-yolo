@@ -1,4 +1,5 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
+import type { ServerPaseoApi } from "./server/permissions";
 import { createYoloController } from "./server/yolo";
 import {
   yoloClearHistoryRpc,
@@ -9,8 +10,11 @@ import {
   yoloStatusRpc,
 } from "./shared/yolo";
 
-export default function contribute(server: PluginServerContext) {
-  const controller = createYoloController();
+// Paseo 0.22 lacks the daemon API, and the pinned SDK does not declare it.
+type DaemonPluginContext = PluginServerContext & { readonly paseo?: ServerPaseoApi };
+
+export default function contribute(server: DaemonPluginContext) {
+  const controller = createYoloController({ backgroundPaseo: server.paseo });
 
   server.handle(yoloStatusRpc, async (_input, { paseo }) => {
     return controller.refresh(paseo);
