@@ -5,11 +5,9 @@ A [Paseo](https://paseo.sh) plugin that adds YOLO mode: automatic approval of ag
 > [!CAUTION]
 > **WARNING: NO APPROVAL PROMPTS.** While YOLO mode is on, commands, file edits, tool calls, mode changes, and plans of every agent on the daemon are approved without asking you. Agents can run arbitrary shell commands and modify or delete any of your files. Only turn it on when you accept full autonomous execution on that host, and turn it off as soon as you finish.
 
-![Confirmation popover opened from the sidebar footer Zap icon showing the warning, scope breakdown, and auto-disarm timer presets](assets/screenshot-popover.png)
+![YOLO mode with a countdown and three entries in the session approval log](assets/screenshot-screen.png)
 
-![YOLO mode console with YOLO mode armed, live countdown timer, +15m extend, sidebar 30m badge, and session approval log](assets/screenshot-screen.png)
-
-![Mobile layout of the YOLO mode console](assets/screenshot-mobile.png)
+[Auto-disarm presets](assets/screenshot-timer.png) · [Compact console](assets/screenshot-mobile.png)
 
 ## How it works
 
